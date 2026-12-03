@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Official image/Xcode inventory:
+    # https://github.com/actions/runner-images/blob/main/images/macos/macos-15-arm64-Readme.md
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Xcode and iOS SDK
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+      - name: Test LumaCore
+        run: xcrun swift test --disable-xctest --package-path LumaCore --scratch-path .build/core
+      - name: Generate Xcode project
+        run: python3 Tools/generate_project.py
+      - name: Verify generated project is current
+        run: git diff --exit-code LumaFrame.xcodeproj
+      - name: Build unsigned iOS Release
+        run: >-
+          xcrun xcodebuild
+          -project LumaFrame.xcodeproj
+          -scheme LumaFrame
+          -configuration Release
+          -destination 'generic/platform=iOS'
+          -derivedDataPath .build/ci
+          CODE_SIGNING_ALLOWED=NO
+          build

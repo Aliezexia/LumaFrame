@@ -448,7 +448,8 @@ final class LumaFrameUITests: XCTestCase {
         app.buttons["liveButton"].tap()
         XCTAssertFalse(lock.exists)
         XCTAssertFalse(app.buttons["recordButton"].isEnabled)
-        XCTAssertTrue(element("automaticShutter", in: app).label.contains("—"))
+        XCTAssertFalse(element("automaticShutter", in: app).label.contains("—"))
+        XCTAssertTrue(element("liveReadingStatus", in: app).exists)
         XCTAssertTrue(app.buttons["measureButton"].isEnabled)
         attach("30-AEL返回实时")
         measure(app)
@@ -491,6 +492,217 @@ final class LumaFrameUITests: XCTestCase {
         XCTAssertFalse(app.buttons["recordButton"].isEnabled)
     }
 
+    func testLiveReadingPrecedesLockAndCannotBeRecorded() {
+        let app = launch()
+        XCTAssertTrue(element("viewfinderReading", in: app).label.hasPrefix("EV "))
+        XCTAssertEqual(element("liveReadingStatus", in: app).label, "实时")
+        XCTAssertFalse(element("automaticShutter", in: app).label.contains("—"))
+        XCTAssertFalse(app.buttons["recordButton"].isEnabled)
+        XCTAssertEqual(app.buttons["measureButton"].label, "锁定测光读数")
+        let liveDelta = element("deltaValue", in: app).value as? String
+        attach("34-实时测光建议")
+        measure(app)
+        XCTAssertEqual(element("deltaValue", in: app).value as? String, liveDelta,
+                       "A 模式实时与锁定偏移应使用同一组显示参数")
+        XCTAssertFalse(element("liveReadingStatus", in: app).exists)
+        XCTAssertTrue(element("aeLockStatus", in: app).exists)
+        XCTAssertTrue(app.buttons["recordButton"].isEnabled)
+        app.buttons["liveButton"].tap()
+        XCTAssertTrue(element("liveReadingStatus", in: app).exists)
+        XCTAssertFalse(app.buttons["recordButton"].isEnabled)
+        selectExposure("S 快门优先", in: app)
+        let shutterPriorityDelta = element("deltaValue", in: app).value as? String
+        measure(app)
+        XCTAssertEqual(element("deltaValue", in: app).value as? String, shutterPriorityDelta,
+                       "S 模式实时与锁定偏移应使用同一组显示参数")
+    }
+
+    func testNDChangesLiveShutterAndPersistsAcrossLaunch() {
+        let app = launch()
+        let before = element("automaticShutter", in: app).label
+        app.buttons["filmButton"].tap()
+        let stepper = app.steppers["filterStopsStepper"]
+        reveal(stepper, in: app)
+        for _ in 0..<9 { increment(stepper) }
+        attach("35-滤镜设置")
+        app.buttons["完成"].tap()
+        XCTAssertTrue(app.buttons["filterChip"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["filterChip"].label.contains("ND8"))
+        XCTAssertNotEqual(element("automaticShutter", in: app).label, before)
+        XCTAssertFalse(app.buttons["recordButton"].isEnabled)
+        let filtered = element("automaticShutter", in: app).label
+        relaunchPreserving(app)
+        XCTAssertTrue(app.buttons["filterChip"].label.contains("ND8"))
+        XCTAssertEqual(element("automaticShutter", in: app).label, filtered)
+        app.buttons["filterChip"].tap()
+        XCTAssertTrue(app.navigationBars["胶卷"].waitForExistence(timeout: 5))
+        app.buttons["完成"].tap()
+        measure(app)
+        attach("36-ND测光主界面")
+    }
+
+    func testReciprocityDisplaysActualExposure() {
+        let app = launch(arguments: ["-ui-testing-long-exposure"])
+        let corrected = element("reciprocityLabel", in: app)
+        XCTAssertTrue(corrected.exists)
+        XCTAssertTrue(corrected.label.contains("倒易律修正后实际曝光"))
+        XCTAssertTrue(corrected.label.contains("2.5"), "2 秒的 HP5 p=1.31 修正约为 2.5 秒")
+        measure(app)
+        XCTAssertTrue(corrected.exists)
+        attach("37-倒易律实际曝光")
+        app.buttons["recordButton"].tap()
+        let row = element("recordParameter_reciprocity", in: app)
+        reveal(row, in: app)
+        XCTAssertTrue(row.label.contains("HP5"))
+        attach("38-倒易律记录参数")
+    }
+
+    func testLensCalibrationIsIndependent() {
+        let app = launch()
+        app.buttons["settingsButton"].tap()
+        let stepper = app.steppers["lensCalibrationStepper"]
+        reveal(stepper, in: app)
+        increment(stepper)
+        let changed = element("lensCalibrationValue", in: app).label
+        XCTAssertTrue(changed.contains("+0.1"))
+        app.buttons["完成"].tap()
+        app.buttons["lens_demo-tele"].tap()
+        app.buttons["settingsButton"].tap()
+        reveal(app.steppers["lensCalibrationStepper"], in: app)
+        XCTAssertTrue(element("lensCalibrationValue", in: app).label.contains("+0.0"))
+        attach("39-当前镜头独立校准")
+        app.buttons["完成"].tap()
+        app.buttons["lens_demo-wide"].tap()
+        app.buttons["settingsButton"].tap()
+        reveal(app.steppers["lensCalibrationStepper"], in: app)
+        XCTAssertEqual(element("lensCalibrationValue", in: app).label, changed)
+    }
+
+    func testClippingBadgesDescribeHighlightsAndShadows() {
+        for kind in ["highlights", "shadows"] {
+            let app = launch(arguments: ["-ui-testing-clipping-\(kind)"])
+            let badge = element("clippingBadge", in: app)
+            XCTAssertTrue(badge.isHittable)
+            XCTAssertTrue(badge.label.contains(kind == "highlights" ? "高光已截断" : "暗部已截断"))
+            XCTAssertEqual(badge.frame.height, element("demoBadge", in: app).frame.height, accuracy: 2)
+            measure(app)
+            XCTAssertTrue(badge.isHittable)
+            XCTAssertTrue(element("aeLockStatus", in: app).isHittable)
+            attach(kind == "highlights" ? "40-高光截断提醒" : "41-暗部截断提醒")
+            app.terminate()
+        }
+    }
+
+    func testEquivalentExposureCombination() {
+        let app = launch()
+        measure(app)
+        compensationAction("补偿说明", in: app)
+        let row = app.buttons["equivalentRow-4"]
+        scrollToExistence(row, in: app)
+        reveal(row, in: app)
+        let label = row.label
+        row.tap()
+        attach("42-等效曝光组合")
+        app.buttons["exposureDone"].tap()
+        XCTAssertTrue(hero("光圈", in: app).label.contains("4"))
+        let shutter = element("automaticShutter", in: app).label.components(separatedBy: "，")[1]
+        XCTAssertTrue(label.contains(shutter), "组合快门应与主界面一致：\(label) / \(shutter)")
+        XCTAssertTrue(element("aeLockStatus", in: app).exists)
+    }
+
+    func testReferenceCameraCalibration() {
+        let app = launch()
+        measure(app)
+        app.buttons["settingsButton"].tap()
+        let source = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "相机参数")).firstMatch
+        showSettingsControl(source, in: app)
+        source.tap()
+        let computed = element("referenceComputedEV100", in: app)
+        showSettingsControl(computed, in: app)
+        XCTAssertTrue(computed.exists)
+        XCTAssertTrue(element("referenceAperture", in: app).exists)
+        XCTAssertTrue(element("referenceShutter", in: app).exists)
+        XCTAssertTrue(element("referenceISO", in: app).exists)
+        showSettingsControl(source, in: app, searchBelow: false)
+        attach("43-参考相机校准")
+        let apply = app.buttons["applyReferenceCalibration"]
+        showSettingsControl(apply, in: app)
+        apply.tap()
+        let note = element("calibrationNote", in: app)
+        // Applying clears the locked reading and removes the parameter rows above the note.
+        showSettingsControl(note, in: app, searchBelow: false)
+        XCTAssertTrue(note.waitForExistence(timeout: 3))
+        XCTAssertTrue(note.label.contains("已应用到当前镜头"))
+    }
+
+    func testReadingDiagnosticsDetails() {
+        let app = launch()
+        measure(app)
+        app.buttons["settingsButton"].tap()
+        let link = app.buttons["readingDetailsLink"]
+        reveal(link, in: app)
+        link.tap()
+        let source = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "演示数据")).firstMatch
+        scrollToExistence(source, in: app)
+        reveal(source, in: app)
+        XCTAssertTrue(source.exists)
+        let share = element("shareReadingDetails", in: app)
+        scrollToExistence(share, in: app)
+        XCTAssertTrue(share.exists)
+        attach("44-读数明细")
+    }
+
+    func testLowLightBadgeAndRecordNote() {
+        let app = launch(arguments: ["-ui-testing-low-light"])
+        XCTAssertTrue(element("lowLightBadge", in: app).isHittable)
+        measure(app)
+        XCTAssertTrue(element("lowLightBadge", in: app).isHittable)
+        attach("45-暗光提醒")
+        app.buttons["recordButton"].tap()
+        let note = element("recordParameter_readingNote", in: app)
+        reveal(note, in: app)
+        XCTAssertTrue(note.label.contains("暗光"))
+        attach("47-暗光记录备注")
+        app.terminate()
+        let combined = launch(arguments: ["-ui-testing-low-light", "-ui-testing-clipping-highlights"])
+        measure(combined)
+        XCTAssertTrue(element("clippingBadge", in: combined).isHittable)
+        XCTAssertTrue(element("aeLockStatus", in: combined).isHittable)
+        attach("46-暗光与截断并存")
+    }
+
+    private func showSettingsControl(_ target: XCUIElement, in app: XCUIApplication, searchBelow: Bool = true) {
+        let form = app.collectionViews["settingsForm"]
+        XCTAssertTrue(form.waitForExistence(timeout: 3))
+        for _ in 0..<15 {
+            let top = app.navigationBars.firstMatch.frame.maxY + 24
+            let bottom = app.windows.firstMatch.frame.maxY - 30
+            let frame = target.exists ? target.frame : .zero
+            if !frame.isEmpty && frame.minY >= top && frame.maxY <= bottom && target.isHittable { return }
+            let above = frame.isEmpty ? !searchBelow : frame.midY < (top + bottom) / 2
+            let origin = app.windows.firstMatch.coordinate(withNormalizedOffset: .zero)
+            let startY = top + (bottom - top) * (above ? 0.3 : 0.7)
+            let endY = top + (bottom - top) * (above ? 0.7 : 0.3)
+            origin.withOffset(CGVector(dx: form.frame.maxX - 25, dy: startY))
+                .press(forDuration: 0.1, thenDragTo: origin.withOffset(CGVector(dx: form.frame.maxX - 25, dy: endY)),
+                       withVelocity: .slow, thenHoldForDuration: 0.4)
+        }
+        XCTFail("设置控件应完整显示：\(target)")
+    }
+
+    private func scrollToExistence(_ target: XCUIElement, in app: XCUIApplication) {
+        for _ in 0..<10 {
+            if target.exists { return }
+            app.collectionViews.firstMatch.swipeUp()
+        }
+        XCTAssertTrue(target.exists, "未找到目标：\(target)\n\(app.debugDescription)")
+    }
+
+    private func increment(_ stepper: XCUIElement) {
+        XCTAssertEqual(stepper.buttons.count, 2)
+        stepper.buttons.element(boundBy: 1).tap()
+    }
+
     private func element(_ id: String, in app: XCUIApplication) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: id).firstMatch
     }
@@ -507,16 +719,30 @@ final class LumaFrameUITests: XCTestCase {
         app.buttons["modePicker"].tap()
         let option = app.buttons[title]
         XCTAssertTrue(option.waitForExistence(timeout: 3))
-        option.tap()
-        eventually("曝光模式选择应生效") { app.buttons["modePicker"].label.contains(String(title.dropFirst(2))) }
+        let applied = { app.buttons["modePicker"].label.contains(String(title.dropFirst(2))) }
+        tapMenuOption(option, until: applied)
+        eventually("曝光模式选择应生效", applied)
     }
     private func selectMetering(_ title: String, in app: XCUIApplication) {
         app.buttons["meteringMenu"].tap()
         let option = app.buttons[title]
         XCTAssertTrue(option.waitForExistence(timeout: 3))
         eventually("测光菜单选项应可操作") { option.isHittable }
+        let applied = { app.buttons["meteringMenu"].label.contains(title) }
+        tapMenuOption(option, until: applied)
+        eventually("测光方式选择应生效", applied)
+    }
+    /// The iOS 26 simulator occasionally drops a synthesized tap on an open system menu: the tap lands on the
+    /// target row (confirmed by screen recordings) but the menu stays open and nothing is selected. Retry only
+    /// while the row is still on screen; the caller still asserts the final effect.
+    private func tapMenuOption(_ option: XCUIElement, until applied: @escaping () -> Bool) {
         option.tap()
-        eventually("测光方式选择应生效") { app.buttons["meteringMenu"].label.contains(title) }
+        for _ in 0..<2 {
+            let done = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in applied() }, object: nil)],
+                                      timeout: 1.5) == .completed
+            if done || !(option.exists && option.isHittable) { return }
+            option.tap()
+        }
     }
     private func selectCompensation(in app: XCUIApplication) {
         reveal(app.buttons["compensationButton"], in: app)
@@ -569,16 +795,27 @@ final class LumaFrameUITests: XCTestCase {
                 $0.exists && $0.isHittable && $0.descendants(matching: .any).matching(targetMatch).firstMatch.exists
             }
             let form = app.collectionViews.firstMatch
-            let targetIsInForm = form.exists && form.isHittable && form.descendants(matching: .any).matching(targetMatch).firstMatch.exists
+            // A Form in a sheet with an opaque presentationBackground reports isHittable == false even though
+            // its rows are hittable; a hittable target inside the form proves the form is the frontmost container.
+            let targetIsInForm = form.exists && (form.isHittable || target.isHittable)
+                && form.descendants(matching: .any).matching(targetMatch).firstMatch.exists
             let container = explicit ?? (targetIsInForm ? form : nil)
             let screen = app.windows.firstMatch.frame
-            let viewport = (container?.frame ?? screen).intersection(screen)
+            var viewport = (container?.frame ?? screen).intersection(screen)
+            if explicit?.identifier == "recordScrollView" {
+                let actionTop = ["reviewExposureRisk", "saveRecord", "continueMetering"].map { app.buttons[$0] }
+                    .filter { $0.exists && $0.isHittable }.map { $0.frame.minY - 16 }.min()
+                if let actionTop { viewport.size.height = max(0, min(viewport.maxY, actionTop) - viewport.minY) }
+            }
             // isHittable may be true for controls clipped by a ScrollView or an overlay.
             if target.isHittable && viewport.insetBy(dx: -1, dy: -1).contains(target.frame) { return }
-            guard let container else { break }
-            let above = target.exists && target.frame.midY < container.frame.midY
-            let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.90, dy: above ? 0.30 : 0.82))
-            let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.90, dy: above ? 0.82 : 0.30))
+            guard container != nil else { break }
+            let above = target.exists && !target.frame.isEmpty && target.frame.midY < viewport.midY
+            let origin = app.windows.firstMatch.coordinate(withNormalizedOffset: .zero)
+            let start = origin.withOffset(CGVector(dx: viewport.minX + viewport.width * 0.90,
+                                                   dy: viewport.minY + viewport.height * (above ? 0.30 : 0.82)))
+            let end = origin.withOffset(CGVector(dx: viewport.minX + viewport.width * 0.90,
+                                                 dy: viewport.minY + viewport.height * (above ? 0.82 : 0.30)))
             start.press(forDuration: 0.05, thenDragTo: end)
         }
         XCTFail("目标控件应能在明确的纵向容器内完整显示：\(target.identifier)")

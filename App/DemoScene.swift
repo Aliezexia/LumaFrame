@@ -53,9 +53,31 @@ enum DemoScene {
         }
     }
 
-    /// Synthetic EV differences come from the same selected visible demo pixels.
-    /// The matrix baseline is the user-selected demo EV, never a real measurement.
-    static func meteringOffset(image: UIImage, mode: MeteringMode, point: MeteringPoint) -> Double {
+    /// Immutable 48×64 grids. Cache this value for the lifetime of a preview image.
+    struct DemoAnalysis {
+        let luminances: [Double]
+        let highlights: [Double]
+        let shadows: [Double]
+        let aspectRatio: Double
+
+        func offset(mode: MeteringMode, point: MeteringPoint) -> Double {
+            guard let selected = SpatialMetering.correction(luminances: luminances, columns: 48, rows: 64,
+                      mode: mode, point: point, aspectRatio: aspectRatio),
+                  let matrix = SpatialMetering.correction(luminances: luminances, columns: 48, rows: 64,
+                      mode: .matrix, aspectRatio: aspectRatio) else { return 0 }
+            return selected - matrix
+        }
+
+        func clipping(mode: MeteringMode, point: MeteringPoint) -> ClippingAssessment {
+            ClippingAssessment.assess(highlights: highlights, shadows: shadows, columns: 48, rows: 64,
+                mode: mode, point: point, aspectRatio: aspectRatio) ?? .none
+        }
+    }
+
+    /// Raster work happens only when constructing the analysis, never when moving the spot.
+    /// Preserve the existing demo offset's 48×64 sRGB resampling and original-pixel
+    /// clipping classification; changing to linear full-resolution averaging would alter EV.
+    static func analysis(image: UIImage) -> DemoAnalysis? {
         let columns = 48, rows = 64
         var pixels = [UInt8](repeating: 0, count: columns * rows * 4)
         let rendered = pixels.withUnsafeMutableBytes { bytes -> Bool in
@@ -65,7 +87,7 @@ enum DemoScene {
             context.draw(cgImage, in: CGRect(x: 0, y: 0, width: columns, height: rows))
             return true
         }
-        guard rendered else { return 0 }
+        guard rendered else { return nil }
         func linear(_ byte: UInt8) -> Double {
             let v = Double(byte) / 255
             return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
@@ -73,12 +95,32 @@ enum DemoScene {
         let values = stride(from: 0, to: pixels.count, by: 4).map { i in
             0.2126 * linear(pixels[i]) + 0.7152 * linear(pixels[i + 1]) + 0.0722 * linear(pixels[i + 2])
         }
-        let aspect = Double(image.size.width / image.size.height)
-        guard let selected = SpatialMetering.correction(luminances: values, columns: columns, rows: rows,
-                  mode: mode, point: point, aspectRatio: aspect),
-              let matrix = SpatialMetering.correction(luminances: values, columns: columns, rows: rows,
-                  mode: .matrix, aspectRatio: aspect) else { return 0 }
-        return selected - matrix
+        guard let source = image.cgImage else { return nil }
+        let width = source.width, height = source.height
+        guard width >= 48, height >= 64 else { return nil }
+        var fullPixels = [UInt8](repeating: 0, count: width * height * 4)
+        return fullPixels.withUnsafeMutableBytes { bytes in
+            guard let context = CGContext(data: bytes.baseAddress, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue),
+                  let base = bytes.baseAddress else { return nil }
+            // Use the same bitmap orientation as meteringOffset above.
+            context.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+            guard let grid = LuminanceSampler.clippingGrid(
+                bgra: UnsafeBufferPointer(start: base.assumingMemoryBound(to: UInt8.self), count: bytes.count),
+                width: width, height: height, bytesPerRow: width * 4,
+                crop: PixelCrop(x: 0, y: 0, width: width, height: height), columns: 48, rows: 64) else { return nil }
+            return DemoAnalysis(luminances: values, highlights: grid.highlights, shadows: grid.shadows,
+                                aspectRatio: Double(image.size.width / image.size.height))
+        }
+    }
+
+    static func meteringOffset(image: UIImage, mode: MeteringMode, point: MeteringPoint) -> Double {
+        analysis(image: image)?.offset(mode: mode, point: point) ?? 0
+    }
+
+    static func clipping(image: UIImage, mode: MeteringMode, point: MeteringPoint) -> ClippingAssessment {
+        analysis(image: image)?.clipping(mode: mode, point: point) ?? .none
     }
 
     static func crop(_ image: UIImage, aspect: CGFloat) -> UIImage {

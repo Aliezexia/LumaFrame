@@ -51,9 +51,38 @@ struct FilmSheet: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("曝光提醒").font(.headline)
                         Text("胶片类型只调整提醒阈值，不自动增加或减少曝光。").font(.subheadline)
-                        Text("测光方式用于取样，不等于局部高光或暗部剪裁检测，也不能预测胶片冲扫后的成片。")
+                        Text("截断提醒来自相机画面，不代表胶片宽容度，也不能预测冲扫后的成片。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
+                GroupBox("滤镜") {
+                    VStack(alignment: .leading, spacing: 12) {
+                    Stepper(value: $model.filterStops, in: 0...13, step: 1.0 / 3) {
+                        LabeledContent("ND 减光", value: model.filterLabel)
+                    }.accessibilityIdentifier("filterStopsStepper")
+                    Text("填写胶片镜头上的滤镜档数；不要重复计算手机镜头上的滤镜。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    }.padding(.top, 8)
+                }
+                GroupBox("倒易律修正") {
+                    VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        Text("胶卷曲线")
+                        Spacer(minLength: 0)
+                        Picker("胶卷曲线", selection: $model.reciprocityProfile) {
+                            ForEach(ReciprocityProfile.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }.pickerStyle(.menu).labelsHidden().accessibilityIdentifier("reciprocityPicker")
+                    }
+                    if model.reciprocityProfile == .custom {
+                        Stepper(value: $model.customReciprocityExponent, in: 1...2, step: 0.01) {
+                            LabeledContent("指数 p", value: String(format: "%.2f", model.customReciprocityExponent))
+                        }
+                    }
+                    if model.reciprocityProfile != .none {
+                        Text("超过 1 秒时按 Tc = Tmᵖ 修正。ILFORD 厂商未提供适用上限，极长曝光需实拍验证。修正只改变实际曝光时间，不改变测光值。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    }.padding(.top, 8)
+                }
                 }.padding(20)
             }.accessibilityIdentifier("filmScrollView")
                 .navigationTitle("胶卷").navigationBarTitleDisplayMode(.inline)
@@ -113,6 +142,37 @@ struct ExposureAdjustmentSheet: View {
                          ? "每次调节 1/3 档。M 模式保留你的参数，只有点击「采用建议」才应用补偿。"
                          : "每次调节 1/3 档。正值增加推荐曝光，负值减少推荐曝光。")
                 }
+                if let ev = model.activeEV100 {
+                    Section {
+                        ForEach([1.4, 2, 2.8, 4, 5.6, 8, 11, 16, 22], id: \.self) { aperture in
+                            let solution = ExposureEngine.solve(mode: .aperturePriority,
+                                setting: ExposureSetting(iso: model.setting.iso, aperture: aperture),
+                                ev100: ev - model.filterStops, compensationEV: model.compensation)
+                            if !solution.isLimited {
+                                let shown = model.reading != nil ? model.setting : (model.liveSolution?.setting ?? model.setting)
+                                Button {
+                                    model.applyEquivalent(aperture: aperture, shutter: solution.setting.shutterSeconds)
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text("f/\(aperture.formatted()) · \(ExposureEngine.shutterLabel(solution.setting.shutterSeconds))")
+                                            if model.reciprocityProfile != .none && solution.setting.shutterSeconds >= 1 {
+                                                let seconds = model.reciprocityProfile.correct(seconds: solution.setting.shutterSeconds, customExponent: model.customReciprocityExponent)?.correctedSeconds ?? solution.setting.shutterSeconds
+                                                Text("实际时间 \(ExposureEngine.shutterLabel(seconds))")
+                                                    .font(.caption).foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Spacer()
+                                        if abs(shown.aperture - aperture) < 0.01 && abs(log2(shown.shutterSeconds / solution.setting.shutterSeconds)) < 0.01 {
+                                            Image(systemName: "checkmark").accessibilityLabel("当前组合")
+                                        }
+                                    }
+                                }.foregroundStyle(.primary)
+                                    .accessibilityIdentifier("equivalentRow-\(aperture.formatted().replacingOccurrences(of: ".", with: "_"))")
+                            }
+                        }
+                    } header: { Text("等效组合") } footer: { Text("同一曝光量的光圈/快门组合，点按采用") }
+                }
                 Section("读数说明") {
                     LabeledContent("场景 EV100") {
                         Text("测得的场景亮度").foregroundStyle(.secondary)
@@ -123,7 +183,7 @@ struct ExposureAdjustmentSheet: View {
                     LabeledContent("曝光补偿") {
                         Text("你希望推荐值偏移多少").foregroundStyle(.secondary)
                     }
-                    Text("曝光提醒基于整体读数，不判断局部高光或暗部剪裁。")
+                    Text("曝光提醒看整体曝光偏移；取景框的截断提醒看测光区域像素。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }.navigationTitle("曝光").navigationBarTitleDisplayMode(.inline)
@@ -134,6 +194,7 @@ struct ExposureAdjustmentSheet: View {
                 }
         }.modifier(LFSheetAppearance(appearance: model.appearance))
             .presentationDetents([.medium, .large])
+            .presentationBackground(Color(uiColor: .systemBackground))
     }
 }
 
@@ -141,6 +202,15 @@ struct SettingsSheet: View {
     @ObservedObject var model: MeterModel
     @Environment(\.dismiss) private var dismiss
     @State private var showResetConfirmation = false
+    @State private var referenceEV100 = 0.0
+    @State private var calibrationNote: String?
+    @State private var referenceSource = 0
+    @State private var referenceAperture = 8.0
+    @State private var referenceShutter = 1.0 / 60
+    @State private var referenceISO = 100.0
+    private var computedEV100: Double {
+        ExposureEngine.ev100(aperture: referenceAperture, shutterSeconds: referenceShutter, iso: referenceISO) ?? 0
+    }
     var body: some View {
         NavigationStack {
             Form {
@@ -155,15 +225,66 @@ struct SettingsSheet: View {
                     Toggle("九宫格", isOn: $model.showGrid)
                 } header: { Text("取景") }
                 Section {
+                    LabeledContent("当前镜头", value: "\(model.lensTitle) · \(model.lensDetail)")
                     Stepper(value: $model.calibration, in: -3...3, step: 0.1) {
                         LabeledContent("测光校准") {
                             Text(String(format: "%+.1f EV", model.calibration))
                                 .lfNumericText(model.calibration)
+                                .accessibilityIdentifier("lensCalibrationValue")
                         }
-                    }
+                    }.accessibilityIdentifier("lensCalibrationStepper")
                     Text("仅在与可靠参考测光表、均匀灰卡比较后调整。正值提高 EV100，推荐的曝光量会减少。修改后必须重新测光。")
                         .font(.footnote).foregroundStyle(.secondary)
+                    if let reading = model.reading {
+                        NavigationLink("读数明细") { ReadingDetailsSheet(reading: reading) }
+                            .accessibilityIdentifier("readingDetailsLink")
+                    }
                 } header: { Text("设备校准") }
+                Section("对照参考测光表校准") {
+                    if model.reading != nil {
+                        Picker("参考来源", selection: $referenceSource) {
+                            Text("测光表 EV").tag(0)
+                            Text("相机参数").tag(1)
+                        }.pickerStyle(.segmented).accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("referenceSourcePicker")
+                        if referenceSource == 1 {
+                            Picker("光圈", selection: $referenceAperture) {
+                                ForEach(ExposureEngine.apertureStops, id: \.self) { Text("f/\($0.formatted())").tag($0) }
+                            }.pickerStyle(.menu).tint(.primary).accessibilityIdentifier("referenceAperture")
+                            Picker("快门", selection: $referenceShutter) {
+                                ForEach(ExposureEngine.shutterStops, id: \.self) { Text(ExposureEngine.shutterLabel($0)).tag($0) }
+                            }.pickerStyle(.menu).tint(.primary).accessibilityIdentifier("referenceShutter")
+                            Picker("ISO", selection: $referenceISO) {
+                                ForEach(ExposureEngine.isoStops, id: \.self) { Text("\(Int($0))").tag($0) }
+                            }.pickerStyle(.menu).tint(.primary).accessibilityIdentifier("referenceISO")
+                            LabeledContent("换算 EV100") {
+                                Text(String(format: "%.2f", computedEV100))
+                            }.accessibilityElement(children: .ignore)
+                                .accessibilityLabel("换算 EV100，\(String(format: "%.2f", computedEV100))")
+                                .accessibilityIdentifier("referenceComputedEV100")
+                        } else {
+                        TextField("参考表 EV100", value: $referenceEV100, format: .number.precision(.fractionLength(1)))
+                            .keyboardType(.numbersAndPunctuation)
+                            .accessibilityIdentifier("referenceEV100")
+                        }
+                        Button("应用到当前镜头") {
+                            if let error = model.calibrate(referenceEV100: referenceSource == 1 ? computedEV100 : referenceEV100) {
+                                calibrationNote = error
+                            } else {
+                                calibrationNote = String(format: "已应用到当前镜头：%+.1f EV。请返回重新测光。", model.calibration)
+                            }
+                        }
+                            .foregroundStyle(.primary).accessibilityIdentifier("applyReferenceCalibration")
+                    } else {
+                        Text("先锁定均匀灰卡读数，再输入参考测光表的 EV100。")
+                    }
+                    if let calibrationNote {
+                        Text(calibrationNote).font(.footnote).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("calibrationNote")
+                    }
+                    Text("使用相同取景范围和光线；应用后须重新测光。校准范围为 ±3 EV。参考相机用 0 曝光补偿，对准充满画面的灰卡读取参数。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Section {
                     Stepper(value: $model.frameNumber, in: 1...9999) {
                         Text("下一张帧号 · \(model.frameNumber)").lfNumericText(model.frameNumber)
@@ -199,6 +320,11 @@ struct SettingsSheet: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 } header: { Text("关于") }
             }.accessibilityIdentifier("settingsForm")
+                .onAppear {
+                    referenceEV100 = model.reading?.ev100 ?? 0
+                    let seconds = 64 / pow(2, referenceEV100)
+                    referenceShutter = ExposureEngine.shutterStops.min(by: { abs(log2($0 / seconds)) < abs(log2($1 / seconds)) }) ?? 1.0 / 60
+                }
                 .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() }.foregroundStyle(.primary) } }
                 .confirmationDialog("开始新胶卷？", isPresented: $showResetConfirmation) {
@@ -207,6 +333,49 @@ struct SettingsSheet: View {
                 } message: { Text("已有相册记录不会改变。") }
         }.modifier(LFSheetAppearance(appearance: model.appearance))
             .presentationDetents([.large])
+    }
+}
+
+private struct ReadingDetailsSheet: View {
+    let reading: CapturedReading
+    private var rows: [(String, String)] {
+        guard let d = reading.diagnostics else { return [] }
+        var values = [
+            ("场景 EV100", String(format: "%.2f", reading.ev100)),
+            ("相机 EV", String(format: "%.2f", d.cameraEV100)),
+            ("空间修正", String(format: "%+.2f EV", d.spatialCorrection)),
+            ("镜头校准", String(format: "%+.2f EV", d.calibrationEV)),
+            ("融合帧数与离散", String(format: "%d 帧 · %.2f EV", d.sampleCount, d.sampleSpread)),
+            ("相机参数", "f/\(d.aperture.formatted(.number.precision(.fractionLength(0...1)))) · \(ExposureEngine.shutterLabel(d.exposureSeconds)) · ISO \(Int(d.iso))"),
+            ("AE 目标偏差", String(format: "%+.2f EV", d.targetOffset)),
+            ("AE 偏置", String(format: "%+.2f EV", d.targetBias)),
+            ("数据来源", d.source.title),
+            ("点测 AE 矩形", d.usesExposureRect ? "是" : "否"),
+            ("测光方式", reading.meteringMode.title),
+            ("镜头", reading.lensTitle)
+        ]
+        if let limit = d.exposureLimit { values.append(("AE 极限", limit.title)) }
+        if !reading.notes.isEmpty { values.append(("备注", reading.notes.map(\.title).joined(separator: "、"))) }
+        return values
+    }
+    private var text: String {
+        "LumaFrame 读数明细\n" + rows.map { "\($0.0)：\($0.1)" }.joined(separator: "\n")
+    }
+    var body: some View {
+        Form {
+            if reading.diagnostics == nil {
+                Text("此读数没有明细")
+            } else {
+                Section {
+                    ForEach(rows.indices, id: \.self) { index in
+                        LabeledContent(rows[index].0, value: rows[index].1)
+                    }
+                } footer: { Text("场景 EV100 包含镜头校准，不含 ND 滤镜。") }
+                ShareLink(item: text) { Label("分享读数明细", systemImage: "square.and.arrow.up") }
+                    .foregroundStyle(.primary)
+                    .accessibilityIdentifier("shareReadingDetails")
+            }
+        }.navigationTitle("读数明细").navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -224,7 +393,7 @@ struct RecordParameter: Identifiable {
             RecordParameter(id: "mode", label: "曝光模式", value: "\(model.mode.rawValue) · \(model.mode.title)"),
             RecordParameter(id: "aperture", label: "光圈", value: "f/\(setting.aperture.formatted(.number.precision(.fractionLength(0...1))))"),
             RecordParameter(id: "shutter", label: "快门", value: ExposureEngine.shutterLabel(setting.shutterSeconds)),
-            RecordParameter(id: "delta", label: "曝光偏移", value: String(format: "%+.1f EV", ExposureEngine.deltaEV(ev100: reading.ev100, setting: setting))),
+            RecordParameter(id: "delta", label: "曝光偏移", value: String(format: "%+.1f EV", model.delta ?? 0)),
             RecordParameter(id: "metering", label: "测光方式", value: reading.meteringMode.title),
             RecordParameter(id: "lens", label: "镜头", value: reading.lensTitle),
             RecordParameter(id: "ev", label: "场景 EV100", value: String(format: "%.1f", reading.ev100)),
@@ -232,6 +401,26 @@ struct RecordParameter: Identifiable {
         ]
         if reading.meteringMode == .spot {
             result.append(RecordParameter(id: "point", label: "取样位置", value: String(format: "横向 %.0f%%\n纵向 %.0f%%", reading.meteringPoint.x * 100, reading.meteringPoint.y * 100)))
+        }
+        if model.filterStops > 0 {
+            result.append(RecordParameter(id: "filter", label: "ND 滤镜", value: model.filterLabel))
+        }
+        if let corrected = model.reciprocityResult {
+            let method = model.reciprocityProfile == .custom ? "自定义估算" : "厂商公式"
+            result.append(RecordParameter(id: "reciprocity", label: "实际曝光时间", value: "\(ExposureEngine.shutterLabel(corrected.correctedSeconds)) · \(model.reciprocityProfile.title)\n\(method)"))
+        }
+        if let warning = model.clippingMessage {
+            result.append(RecordParameter(id: "clipping", label: "截断提醒", value: warning))
+        }
+        if !model.readingNotes.isEmpty {
+            let value = model.readingNotes.map { note in
+                switch note {
+                case .lowLight: return "暗光·仅供参考"
+                case .highlightRemetered: return "高光已重测"
+                case .shadowRemetered: return "暗部已重测"
+                }
+            }.joined(separator: "、")
+            result.append(RecordParameter(id: "readingNote", label: "读数提示", value: value))
         }
         return result
     }
@@ -264,7 +453,7 @@ struct RecordSheet: View {
     init(model: MeterModel, draft: RecordDraft, parameters: [RecordParameter] = []) {
         self.model = model
         self.draft = draft
-        _parameters = State(initialValue: parameters)
+        _parameters = State(initialValue: parameters.isEmpty ? draft.parameters : parameters)
     }
 
     var body: some View {

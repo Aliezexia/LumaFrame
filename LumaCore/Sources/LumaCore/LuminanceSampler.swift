@@ -82,6 +82,63 @@ public enum LuminanceSampler {
         return result
     }
 
+    /// Pixel-level clipping with the same equal-area coverage as grid().
+    public static func clippingGrid(
+        bgra: UnsafeBufferPointer<UInt8>,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        crop: PixelCrop,
+        columns: Int,
+        rows: Int
+    ) -> (highlights: [Double], shadows: [Double])? {
+        guard width > 0, height > 0, bytesPerRow > 0,
+              columns > 0, rows > 0,
+              crop.x >= 0, crop.y >= 0, crop.width > 0, crop.height > 0,
+              crop.x <= width, crop.y <= height,
+              crop.width <= width - crop.x, crop.height <= height - crop.y,
+              columns <= crop.width, rows <= crop.height,
+              bgra.baseAddress != nil else { return nil }
+
+        let rowBytes = width.multipliedReportingOverflow(by: 4)
+        let lastRow = (height - 1).multipliedReportingOverflow(by: bytesPerRow)
+        let count = columns.multipliedReportingOverflow(by: rows)
+        guard !rowBytes.overflow, rowBytes.partialValue <= bytesPerRow,
+              !lastRow.overflow, !count.overflow else { return nil }
+        let requiredBytes = lastRow.partialValue.addingReportingOverflow(rowBytes.partialValue)
+        guard !requiredBytes.overflow, requiredBytes.partialValue <= bgra.count else { return nil }
+
+        // Precompute horizontal coverage once; reuse it across every image row.
+        let horizontal = spans(origin: crop.x, length: crop.width, divisions: columns)
+        let vertical = spans(origin: crop.y, length: crop.height, divisions: rows)
+        let cellArea = Double(crop.width) / Double(columns) * Double(crop.height) / Double(rows)
+        var highlights = [Double](repeating: 0, count: count.partialValue)
+        var shadows = highlights
+        for row in 0..<rows {
+            let ySpan = vertical[row]
+            for column in 0..<columns {
+                let xSpan = horizontal[column]
+                var highSum = 0.0, lowSum = 0.0
+                for (yIndex, yWeight) in ySpan.weights.enumerated() {
+                    let rowOffset = (ySpan.first + yIndex) * bytesPerRow
+                    var highRow = 0.0, lowRow = 0.0
+                    for (xIndex, xWeight) in xSpan.weights.enumerated() {
+                        let offset = rowOffset + (xSpan.first + xIndex) * 4
+                        let peak = max(bgra[offset], max(bgra[offset + 1], bgra[offset + 2]))
+                        if peak >= ClippingAssessment.highlightChannelThreshold { highRow += xWeight }
+                        if peak <= ClippingAssessment.shadowChannelThreshold { lowRow += xWeight }
+                    }
+                    highSum += highRow * yWeight
+                    lowSum += lowRow * yWeight
+                }
+                // Clamp only floating-point rounding at the mathematical limits.
+                highlights[row * columns + column] = min(1, max(0, highSum / cellArea))
+                shadows[row * columns + column] = min(1, max(0, lowSum / cellArea))
+            }
+        }
+        return (highlights, shadows)
+    }
+
     private struct Span {
         let first: Int
         let weights: [Double]

@@ -79,6 +79,20 @@ public enum ExposureRisk: String, Codable, Sendable {
 /// Exposure math only. Camera metering quality, scene contrast and film latitude
 /// cannot be inferred from these values.
 public enum ExposureEngine {
+    /// Display ND in thirds of a stop; integer stops also have an exact filter factor.
+    public static func filterLabel(stops: Double, short: Bool = false) -> String {
+        guard stops.isFinite else { return "—" }
+        let thirds = Int((min(13, max(0, stops)) * 3).rounded())
+        let whole = thirds / 3
+        let remainder = thirds % 3
+        let fraction = remainder == 1 ? "⅓" : remainder == 2 ? "⅔" : ""
+        let amount = (whole > 0 || remainder == 0 ? String(whole) : "") + fraction
+        if remainder == 0 {
+            let factor = 1 << whole
+            return short ? "ND\(factor)" : "\(amount) 档 · ND\(factor)"
+        }
+        return short ? "ND \(amount)" : "\(amount) 档"
+    }
     /// Conventional nominal 1/3-stop values; slight rounding differences are intentional.
     public static let isoStops: [Double] = [
         25, 32, 40, 50, 64, 80, 100, 125, 160, 200, 250, 320,
